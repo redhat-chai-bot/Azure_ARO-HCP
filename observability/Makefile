@@ -41,6 +41,14 @@ alerts: verify-no-prom-alerts-in-bicep verify-alert-metrics
 	EXTRA_FLAGS=$(GENERATOR_FLAGS) make -C ../tooling/prometheus-rules alerts
 .PHONY: alerts
 
+# The observability-prometheus presubmit runs `make test-alerts` when that target
+# exists and only falls back to `make alerts`. Keep the alert metric check a
+# prerequisite of both, so it keeps running when test-alerts is redefined
+# (Azure/ARO-HCP#5900 makes it generate and test the rules). Depending on alerts
+# keeps the presubmit generating and testing the rules until then.
+test-alerts: verify-alert-metrics alerts
+.PHONY: test-alerts
+
 verify-alert-metrics:
 	make -C ../tooling/prometheus-rules verify-alert-metrics
 .PHONY: verify-alert-metrics

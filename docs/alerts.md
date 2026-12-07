@@ -95,8 +95,9 @@ the metric in its own PR first, separately from the alert rule.
 Keeping the metric and the alert in separate PRs ensures an untested alert is
 never deployed to production alongside the metric it depends on.
 
-CI checks part of this rule: `make -C observability alerts`, which the `observability-prometheus`
-presubmit runs, first runs `verify-alert-metrics`. The check compares the PR with its base commit,
+CI checks part of this rule: the `observability-prometheus` presubmit runs
+`make -C observability test-alerts`, which, like the `alerts` target, first runs
+`verify-alert-metrics`. The check compares the PR with its base commit,
 so it proves only that a metric is already merged to the base branch (`main`), not that it is
 deployed to PROD or has collected enough data there. Waiting for the PROD rollout before you open
 the alert PR remains your responsibility. The check fails when:
