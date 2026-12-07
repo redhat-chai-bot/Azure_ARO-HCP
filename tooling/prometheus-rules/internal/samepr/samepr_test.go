@@ -443,6 +443,10 @@ kind: ConfigMap
 	}
 }
 
+func TestAlternation(t *testing.T) {
+	require.Equal(t, `foo:errors:rate5m|foo\.bar_total`, alternation([]string{"foo:errors:rate5m", "foo.bar_total"}))
+}
+
 // apply returns tree with changes on top; "" deletes a file.
 func apply(tree, changes map[string]string) map[string]string {
 	out := maps.Clone(tree)

@@ -401,12 +401,12 @@ func parseRules(content string) ([]monitoringv1.Rule, error) {
 	if yaml.Unmarshal([]byte(content), &typeMeta) != nil || typeMeta.Kind != "PrometheusRule" {
 		return nil, nil
 	}
-	var pr monitoringv1.PrometheusRule
-	if err := yaml.Unmarshal([]byte(content), &pr); err != nil {
+	var doc monitoringv1.PrometheusRule
+	if err := yaml.Unmarshal([]byte(content), &doc); err != nil {
 		return nil, fmt.Errorf("PrometheusRule does not parse: %w", err)
 	}
 	var out []monitoringv1.Rule
-	for _, g := range pr.Spec.Groups {
+	for _, g := range doc.Spec.Groups {
 		out = append(out, g.Rules...)
 	}
 	return out, nil
@@ -494,7 +494,7 @@ func alertsUsing(git Git, changed map[string]taint) ([]violation, error) {
 	read := map[string][]rule{} // HEAD rule files read so far
 	frontier := slices.Sorted(maps.Keys(changed))
 	for len(frontier) > 0 {
-		files, err := grep(git, "-l", "-w", "-E", strings.Join(frontier, "|"), "HEAD", "--", "*.yaml", "*.yml")
+		files, err := grep(git, "-l", "-w", "-E", alternation(frontier), "HEAD", "--", "*.yaml", "*.yml")
 		if err != nil {
 			return nil, err
 		}
@@ -562,10 +562,9 @@ func existingAtBase(git Git, base string, names []string) (map[string]bool, erro
 		return found, nil
 	}
 	// One alternation is far faster than one -e per name (git tries every -e
-	// pattern on every line). Names only contain [A-Za-z0-9_:]: nothing to escape.
+	// pattern on every line).
 	slices.Sort(names)
-	pattern := strings.Join(slices.Compact(names), "|")
-	out, err := grep(git, "-I", "-h", "-o", "-w", "-E", pattern, base, "--", ":/")
+	out, err := grep(git, "-I", "-h", "-o", "-w", "-E", alternation(slices.Compact(names)), base, "--", ":/")
 	if err != nil {
 		return nil, err
 	}
@@ -573,6 +572,17 @@ func existingAtBase(git Git, base string, names []string) (map[string]bool, erro
 		found[name] = true
 	}
 	return found, nil
+}
+
+// alternation returns an extended regular expression that matches any of names.
+// Recording rule names come from YAML, so they are escaped even though metric
+// names rarely need it.
+func alternation(names []string) string {
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = regexp.QuoteMeta(name)
+	}
+	return strings.Join(quoted, "|")
 }
 
 // grep runs git grep. It exits 1 when nothing matches: no output, not an error.
