@@ -16,7 +16,10 @@ package e2e
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -86,6 +89,17 @@ var _ = Describe("Engineering", func() {
 			)
 			Expect(err).NotTo(HaveOccurred(), "failed to create HCP cluster %q", customerClusterName)
 
+			By("getting the ARM resource ID of the HCP cluster")
+			cluster, err := framework.GetHCPCluster20240610(ctx,
+				tc.Get20240610ClientFactoryOrDie(ctx).NewHcpOpenShiftClustersClient(),
+				*resourceGroup.Name,
+				customerClusterName,
+			)
+			Expect(err).NotTo(HaveOccurred(), "failed to get HCP cluster %q", customerClusterName)
+			Expect(cluster.ID).NotTo(BeNil(), "ARM resource ID of HCP cluster %q was nil", customerClusterName)
+			clusterResourceID := *cluster.ID
+			Expect(clusterResourceID).NotTo(BeEmpty(), "ARM resource ID of HCP cluster %q was empty", customerClusterName)
+
 			// Confusingly.the HCP workspace lives in the svc subscription, not mgmt
 			svcSubscriptionNameStr, err := config.GetStringByPath(serviceConfig, "svc.subscription.key")
 			Expect(err).NotTo(HaveOccurred(), "failed to resolve svc.subscription.key")
@@ -108,11 +122,20 @@ var _ = Describe("Engineering", func() {
 				description string
 			}
 
-			// Note, using ingresscontroller_info for now, other metrics can be added later.
+			// The IngressController condition metrics carry the cluster's ARM
+			// resource ID as resource_id, which scopes the check to the HCP under
+			// test. ARM resource IDs are case-insensitive, hence (?i). The test
+			// creates no node pool, so the router cannot run and the condition's
+			// status is not predictable: the series must exist, with any status.
+			resourceIDMatcher := strconv.Quote("(?i)" + regexp.QuoteMeta(clusterResourceID))
 			checks := []metricCheck{
 				{
 					query:       `ingresscontroller_info{hostedcontrolplane=~".+", container="kube-state-metrics"}`,
 					description: "ingresscontroller_info from kube-state-metrics",
+				},
+				{
+					query:       fmt.Sprintf(`ingresscontroller_load_balancer_ready{resource_id=~%s, name="default", container="kube-state-metrics"}`, resourceIDMatcher),
+					description: fmt.Sprintf("ingresscontroller_load_balancer_ready from kube-state-metrics for cluster %s", clusterResourceID),
 				},
 			}
 

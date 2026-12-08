@@ -1,0 +1,47 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  labels:
+    app.kubernetes.io/name: kube-state-metrics-hcp
+  name: kube-state-metrics-hcp
+  namespace: ocm-arohcppers-abc123-xyz
+  ownerReferences:
+  - apiVersion: hypershift.openshift.io/v1beta1
+    kind: HostedControlPlane
+    name: test-hcp
+    uid: uid-123
+spec:
+  endpoints:
+  - interval: 30s
+    metricRelabelings:
+    - action: replace
+      replacement: ocm-arohcppers-abc123-xyz
+      targetLabel: hostedcontrolplane
+    - action: replace
+      regex: (.+)
+      sourceLabels:
+      - exported_namespace
+      targetLabel: namespace
+    - action: replace
+      regex: ingresscontroller_available|ingresscontroller_load_balancer_ready|ingresscontroller_dns_ready|ingresscontroller_deployment_available
+      replacement: 6f1c2b3a-4d5e-4f60-8a7b-9c0d1e2f3a4b
+      sourceLabels:
+      - __name__
+      targetLabel: _id
+    - action: replace
+      regex: ingresscontroller_available|ingresscontroller_load_balancer_ready|ingresscontroller_dns_ready|ingresscontroller_deployment_available
+      replacement: /subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test-rg/providers/Microsoft.RedHatOpenShift/hcpOpenShiftClusters/test-cluster
+      sourceLabels:
+      - __name__
+      targetLabel: resource_id
+    port: http-metrics
+    relabelings:
+    - action: replace
+      replacement: hcp
+      targetLabel: microsoft_metrics_include_label
+  namespaceSelector:
+    matchNames:
+    - ocm-arohcppers-abc123-xyz
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kube-state-metrics-hcp

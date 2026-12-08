@@ -20,10 +20,12 @@ import (
 	"fmt"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -31,7 +33,9 @@ import (
 	appsac "k8s.io/client-go/applyconfigurations/apps/v1"
 	coreac "k8s.io/client-go/applyconfigurations/core/v1"
 	"k8s.io/client-go/dynamic"
+	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -97,9 +101,11 @@ type KSMHCPController struct {
 	kubeClientset kubernetes.Interface
 	dynamicClient dynamic.Interface
 	hcpLister     hcplisters.HostedControlPlaneLister
-	hasSynced     []cache.InformerSynced
-	workqueue     workqueue.TypedRateLimitingInterface[string]
-	ksmImage      string
+	// namespaceLister reads the Azure resource ID annotation of HCP namespaces.
+	namespaceLister corelisters.NamespaceLister
+	hasSynced       []cache.InformerSynced
+	workqueue       workqueue.TypedRateLimitingInterface[string]
+	ksmImage        string
 	// monitoringAPIGroup is the API group of the ServiceMonitor the controller
 	// creates (monitoring.coreos.com by default, azmonitoring.coreos.com in AMA mode).
 	monitoringAPIGroup string
@@ -110,6 +116,7 @@ func NewKSMHCPController(
 	kubeClientset kubernetes.Interface,
 	dynamicClient dynamic.Interface,
 	hcpInformer hcpinformers.HostedControlPlaneInformer,
+	namespaceInformer coreinformers.NamespaceInformer,
 	deploymentInformer cache.SharedIndexInformer,
 	serviceInformer cache.SharedIndexInformer,
 	configMapInformer cache.SharedIndexInformer,
@@ -124,9 +131,11 @@ func NewKSMHCPController(
 		kubeClientset:      kubeClientset,
 		dynamicClient:      dynamicClient,
 		hcpLister:          hcpInformer.Lister(),
+		namespaceLister:    namespaceInformer.Lister(),
 		monitoringAPIGroup: monitoringAPIGroup,
 		hasSynced: []cache.InformerSynced{
 			hcpInformer.Informer().HasSynced,
+			namespaceInformer.Informer().HasSynced,
 			deploymentInformer.HasSynced,
 			serviceInformer.HasSynced,
 			configMapInformer.HasSynced,
@@ -161,6 +170,21 @@ func NewKSMHCPController(
 		return nil, fmt.Errorf("failed to add HCP event handler: %w", err)
 	}
 
+	// The resource_id identity label comes from the HCP namespace annotation,
+	// so a change of that annotation must re-render the namespace's ServiceMonitor.
+	enqueueNamespaceHCPs := cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) {
+			c.handleNamespaceChange(nil, obj)
+		},
+		UpdateFunc: func(old, new interface{}) {
+			c.handleNamespaceChange(old, new)
+		},
+	}
+
+	if _, err := namespaceInformer.Informer().AddEventHandler(enqueueNamespaceHCPs); err != nil {
+		return nil, fmt.Errorf("failed to add Namespace event handler: %w", err)
+	}
+
 	enqueueOwner := cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			c.enqueueForOwner(obj)
@@ -191,6 +215,35 @@ func NewKSMHCPController(
 	}
 
 	return c, nil
+}
+
+// handleNamespaceChange enqueues the HostedControlPlanes in a namespace whose
+// Azure resource ID annotation changed. oldObj is nil for a namespace the
+// informer has just observed, which counts as a change when the annotation is set.
+func (c *KSMHCPController) handleNamespaceChange(oldObj, newObj interface{}) {
+	newNamespace, ok := newObj.(*corev1.Namespace)
+	if !ok {
+		return
+	}
+	var oldResourceID string
+	if oldNamespace, ok := oldObj.(*corev1.Namespace); ok {
+		oldResourceID = oldNamespace.Annotations[hypershiftv1beta1.ManagedAzureResourceIDAnnotation]
+	}
+	if newNamespace.Annotations[hypershiftv1beta1.ManagedAzureResourceIDAnnotation] == oldResourceID {
+		return
+	}
+	c.enqueueHCPsInNamespace(newNamespace.Name)
+}
+
+func (c *KSMHCPController) enqueueHCPsInNamespace(namespace string) {
+	hcps, err := c.hcpLister.HostedControlPlanes(namespace).List(labels.Everything())
+	if err != nil {
+		utilruntime.HandleError(fmt.Errorf("failed to list HostedControlPlanes in namespace %q: %w", namespace, err))
+		return
+	}
+	for _, hcp := range hcps {
+		c.workqueue.Add(hcp.Namespace + "/" + hcp.Name)
+	}
 }
 
 func (c *KSMHCPController) enqueueForOwner(obj interface{}) {
@@ -311,7 +364,12 @@ func (c *KSMHCPController) reconcile(ctx context.Context, hcp *hypershiftv1beta1
 		return fmt.Errorf("failed to apply service in %s: %w", ns, err)
 	}
 
-	serviceMonitor, err := buildServiceMonitor(ns, c.monitoringAPIGroup, ownerRef)
+	identity := c.resolveIdentity(hcp)
+	if identity.clusterID == "" || identity.resourceID == "" {
+		logger.V(4).Info("Cluster identity incomplete, omitting the missing identity labels from the ServiceMonitor",
+			"clusterID", identity.clusterID, "resourceID", identity.resourceID)
+	}
+	serviceMonitor, err := buildServiceMonitor(ns, c.monitoringAPIGroup, identity, ownerRef)
 	if err != nil {
 		return fmt.Errorf("failed to build servicemonitor in %s: %w", ns, err)
 	}
@@ -325,6 +383,21 @@ func (c *KSMHCPController) reconcile(ctx context.Context, hcp *hypershiftv1beta1
 
 	logger.Info("Reconciled KSM resources for HostedControlPlane")
 	return nil
+}
+
+// resolveIdentity returns the cluster identity of the HostedControlPlane: the
+// cluster ID from spec.clusterID and the Azure resource ID from the annotation
+// on the HCP namespace. A missing namespace or annotation leaves the resource
+// ID empty instead of failing, so the other KSM resources still reconcile.
+func (c *KSMHCPController) resolveIdentity(hcp *hypershiftv1beta1.HostedControlPlane) clusterIdentity {
+	identity := clusterIdentity{clusterID: hcp.Spec.ClusterID}
+	namespace, err := c.namespaceLister.Get(hcp.Namespace)
+	if err != nil {
+		// The lister only fails when the namespace is not in the cache.
+		return identity
+	}
+	identity.resourceID = namespace.Annotations[hypershiftv1beta1.ManagedAzureResourceIDAnnotation]
+	return identity
 }
 
 // deleteStaleServiceMonitor removes the kube-state-metrics ServiceMonitor from
